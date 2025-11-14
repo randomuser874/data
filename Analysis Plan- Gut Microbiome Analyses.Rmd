@@ -1,0 +1,374 @@
+---
+title: "Analysis Plan- Gut Microbiome Analyses"
+author: "Team Omics"
+date: "`r Sys.Date()`"
+output: html_document
+---
+*All gut microbiome analyses were conducted in R version 4.5.1 [Not] Part in a Rumble.*
+
+```{r}
+library(phyloseq)
+library(dplyr)
+library(SummarizedExperiment)
+library(lefser)
+library(forcats)
+library(ggplot2)
+```
+
+
+```{r}
+# Microbiome RDS file
+ps <- readRDS("/[FILEPATH]")
+
+# Metadata
+meta <- read.csv("PatientMetadata.csv",
+                 skip = 5, header = TRUE, check.names = FALSE)
+
+# Microbiome table (rows = samples, cols = taxa/features)
+stool <- read.csv("StoolSamplesTable.csv",
+                  skip = 2, header = TRUE, check.names = FALSE,
+                  fileEncoding = "latin1", stringsAsFactors = FALSE)
+
+# Metabolite table (raw)
+metabs <- read.csv("SerumMetabolitesRawTable.csv",
+                   skip = 4, header = TRUE, check.names = FALSE)
+
+# Antibiotics table
+abx <- read.csv("AntibioticsTable.csv",
+                skip = 3, header = TRUE)
+
+# Metabolite IDs
+metabIDs <- read.csv("MetabolitesIDTable.csv",
+                     skip = 4, header = TRUE)
+```
+
+```{r}
+## 1) Attach 7-day NF risk to ps from meta (keep this tiny & robust)
+sd <- as(sample_data(ps), "data.frame")
+
+sd$Patient_ID <- as.character(sd$Patient_ID)
+sd$SampleDayRelativeToD1Chemo <- suppressWarnings(as.numeric(sd$SampleDayRelativeToD1Chemo))
+meta$Patient_ID <- as.character(meta$Patient_ID)
+meta$FirstNFDayRelativeToD1Chemo <- suppressWarnings(as.numeric(meta$FirstNFDayRelativeToD1Chemo))
+
+sd <- sd %>%
+  left_join(meta %>% select(Patient_ID, FirstNFDayRelativeToD1Chemo), by = "Patient_ID") %>%
+  mutate(
+    days_to_nf = FirstNFDayRelativeToD1Chemo - SampleDayRelativeToD1Chemo,
+    Risk7d = ifelse(is.finite(days_to_nf) & days_to_nf >= 0 & days_to_nf <= 7, "High", "Low")
+  )
+
+sample_data(ps)$Risk7d <- sd$Risk7d
+
+## 2) Genus matrix (leaf level at genus), keep labeled samples
+ps_gen <- if (!"Genus" %in% colnames(tax_table(ps))) tax_glom(ps, taxrank = "Genus") else ps
+ps_gen <- subset_samples(ps_gen, !is.na(Risk7d))
+
+## 3) SummarizedExperiment with counts (features as rows)
+counts <- as(otu_table(ps_gen), "matrix")
+if (!taxa_are_rows(ps_gen)) counts <- t(counts)
+
+coldata <- as(sample_data(ps_gen), "data.frame")
+# Set reference category explicitly (Low as reference here)
+coldata$Risk7d <- droplevels(factor(coldata$Risk7d, levels = c("Low", "High")))
+stopifnot(nlevels(coldata$Risk7d) == 2L)
+
+se <- SummarizedExperiment(assays = list(counts = counts), colData = coldata)
+
+## 4) Use only terminal nodes & convert to relative abundances
+# Terminal nodes: if your rownames are plain genus labels (not hierarchical paths),
+# get_terminal_nodes() will typically just return the same set; it’s safe to call.
+tn <- tryCatch(get_terminal_nodes(rownames(se)), error = function(e) rownames(se))
+se_tn <- se[unique(tn), ]  # keep leaves only (avoids collinearity with ancestors)
+
+se_ra <- relativeAb(se_tn)  # <-- IMPORTANT: pass THIS into lefser()
+
+
+# 0) Grab the relative-abundance matrix from se_ra (assay name agnostic)
+an <- names(assays(se_ra))
+mat <- assay(se_ra, if ("relab" %in% an) "relab" else an[1])  # matrix: features x samples
+
+# 1) Light de-noising to reduce LDA collinearity
+#    (a) drop empty taxa, (b) keep taxa present in ≥10% samples, (c) drop near-zero variance, (d) drop duplicate rows
+keep_nonempty <- rowSums(mat, na.rm = TRUE) > 0
+mat <- mat[keep_nonempty, , drop = FALSE]
+
+keep_prev <- rowMeans(mat > 0, na.rm = TRUE) >= 0.10
+mat <- mat[keep_prev, , drop = FALSE]
+
+keep_var <- apply(mat, 1, function(x) sd(x, na.rm = TRUE)) > 1e-8
+mat <- mat[keep_var, , drop = FALSE]
+
+# (optional) drop exact duplicate profiles across samples
+dup <- duplicated(round(mat, 12))
+if (any(dup)) mat <- mat[!dup, , drop = FALSE]
+
+# 2) Put filtered matrix back into a SE (use same colData)
+se_ra_f <- SummarizedExperiment(assays = list(relab = mat),
+                                colData = colData(se_ra))
+
+# 3) Run lefser and plot
+set.seed(1234)
+res <- lefser(se_ra_f, classCol = "Risk7d")  # subclassCol not used here
+# lefserPlot(res, title = "LEfSe: NF High vs Low (7-day window)")
+# 
+# # Inspect hits (positive scores = enriched in the non-reference level)
+# head(res[order(-abs(res$scores)), ], 20)
+# subset(res, grepl("Akkermansia", features, ignore.case = TRUE))
+
+## 5) Make a readable plot (top 25 by |score|) with clear group colors
+lefser_df <- as.data.frame(res)
+## Reference is printed by lefser; with ref="Low", positive ⇒ High-enriched
+ref <- levels(colData(se_ra)$Risk7d)[1]
+other <- setdiff(levels(colData(se_ra)$Risk7d), ref)
+lefser_df$group <- ifelse(lefser_df$scores > 0, other, ref)
+lefser_df$abs_score <- abs(lefser_df$scores)
+
+## If your feature IDs are ASVs, try to attach Genus labels from ps_gen:
+tax_df <- as.data.frame(tax_table(ps_gen))
+tax_df$feature <- rownames(tax_df)
+lefser_df <- lefser_df %>%
+  left_join(tax_df %>% select(feature, Genus), by = c("features" = "feature")) %>%
+  mutate(label = ifelse(!is.na(Genus) & nzchar(Genus), Genus, features))
+
+
+topN <- 50
+
+plot_df <- lefser_df %>%
+  mutate(label = ifelse(!is.na(Genus) & nzchar(Genus), Genus, features),
+         abs_score = abs(scores)) %>%
+  group_by(label) %>%                                # collapse to one row per label
+  slice_max(order_by = abs_score, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  arrange(desc(abs_score)) %>%
+  slice_head(n = min(topN, nrow(.))) %>%
+  arrange(scores) %>%                                # ascending → bottom=lowest, top=highest
+  mutate(label = factor(label, levels = label))      # lock order
+
+ggplot(plot_df, aes(x = label, y = scores, fill = group)) +
+  geom_col(width = 0.8) +
+  coord_flip() +
+  scale_fill_manual(values = c(High = "firebrick", Low = "steelblue")) +
+  labs(title = "LDA Effect Size: NF High vs Low",
+       x = NULL, y = "LDA score") +
+  theme_minimal(base_size = 12) +
+  theme(legend.title = element_blank(),
+        axis.text.y = element_text(size = 9))
+
+
+```
+
+```{r}
+library(phyloseq)
+library(ggplot2)
+
+
+
+# Start from ps_gen created in your new script (already genus-level and Risk7d-filtered)
+pcoa_ps <- transform_sample_counts(ps_gen, function(x) {
+  s <- sum(x, na.rm = TRUE)
+  if (is.finite(s) && s > 0) x / s else x * 0
+})
+
+# Drop empty samples/taxa (after RA transform)
+pcoa_ps <- prune_samples(sample_sums(pcoa_ps) > 0, pcoa_ps)
+pcoa_ps <- prune_taxa(taxa_sums(pcoa_ps) > 0, pcoa_ps)
+
+# Sanity checks
+stopifnot(sum(is.na(as(otu_table(pcoa_ps), "matrix"))) == 0)
+stopifnot(all(sample_sums(pcoa_ps) > 0))
+stopifnot(all(taxa_sums(pcoa_ps)   > 0))
+
+# PCoA on Bray–Curtis
+ord <- ordinate(pcoa_ps, method = "PCoA", distance = "bray")
+
+plot_ordination(pcoa_ps, ord, color = "Risk7d") +
+  geom_point(size = 3, alpha = 0.85) +
+  theme_minimal(base_size = 13) +
+  labs(title = "PCoA (Bray–Curtis) at Genus level",
+       subtitle = "Relative abundance; empty samples/taxa pruned")
+
+
+```
+
+```{r}
+library(ggplot2)
+
+plot_ordination(pcoa_ps, ord, color = "Risk7d") +
+  geom_point(size = 3, alpha = 0.85) +
+  stat_ellipse(aes(color = Risk7d),
+               type = "t",      # robust ellipse (good for microbiome data)
+               linewidth = 1) +
+  theme_minimal(base_size = 13) +
+  labs(title = "PCoA (Bray–Curtis) at Genus level",
+       subtitle = "Relative abundance",
+       color = "Risk 7d")
+
+```
+
+```{r}
+## Attach diarrhea info to sample_data(ps) just like Risk7d
+
+sd <- as(sample_data(ps), "data.frame")
+
+sd$Patient_ID <- as.character(sd$Patient_ID)
+sd$SampleDayRelativeToD1Chemo <- suppressWarnings(as.numeric(sd$SampleDayRelativeToD1Chemo))
+
+meta$Patient_ID <- as.character(meta$Patient_ID)
+meta$DiarrheaStartDayRelativeToD1Chemo <- suppressWarnings(
+  as.numeric(meta$DiarrheaStartDayRelativeToD1Chemo)
+)
+
+sd <- sd %>%
+  left_join(meta %>%
+              select(Patient_ID, DiarrheaStartDayRelativeToD1Chemo),
+            by = "Patient_ID") %>%
+  mutate(
+    days_to_diarrhea = DiarrheaStartDayRelativeToD1Chemo - SampleDayRelativeToD1Chemo,
+    Diarrhea7d = case_when(
+      # never had recorded diarrhea (no start day)
+      is.na(DiarrheaStartDayRelativeToD1Chemo) ~ "No_diarrhea_recorded",
+      # diarrhea occurs within 0–7 days *after* this sample
+      is.finite(days_to_diarrhea) & days_to_diarrhea >= 0 & days_to_diarrhea <= 7 ~ "High",
+      TRUE ~ "Low"
+    )
+  )
+
+# Attach back to ps
+sample_data(ps)$Diarrhea7d <- sd$Diarrhea7d
+
+# Genus-level object (like your NF code)
+ps_gen <- if (!"Genus" %in% colnames(tax_table(ps))) tax_glom(ps, taxrank = "Genus") else ps
+
+# Keep only samples with a meaningful Diarrhea7d
+ps_gen_d <- subset_samples(
+  ps_gen,
+  !is.na(Diarrhea7d) & Diarrhea7d != "No_diarrhea_recorded"
+)
+
+# Start from your diarrhea-subset object
+ps_gen_d <- subset_samples(
+  ps_gen,
+  !is.na(Diarrhea7d) & Diarrhea7d != "No_diarrhea_recorded"
+)
+
+## A) Replace any NA in the count table with 0
+ps_gen_d <- transform_sample_counts(ps_gen_d, function(x) {
+  x[is.na(x)] <- 0
+  x
+})
+
+## B) Drop samples with zero total counts (Bray can't handle all-zero)
+ps_gen_d <- prune_samples(sample_sums(ps_gen_d) > 0, ps_gen_d)
+
+## C) (Optional but safe) Drop taxa that are zero everywhere
+ps_gen_d <- prune_taxa(taxa_sums(ps_gen_d) > 0, ps_gen_d)
+
+# Bray–Curtis distance + PCoA
+bray_d <- phyloseq::distance(ps_gen_d, method = "bray")
+ord_d  <- ordinate(ps_gen_d, method = "PCoA", distance = bray_d)
+
+# Plot, colored by diarrhea group
+plot_ordination(ps_gen_d, ord_d, color = "Diarrhea7d") +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(
+    title = "PCoA of Bray–Curtis Distances by 7-day Diarrhea Risk",
+    color = "Diarrhea 7d"
+  ) +
+  theme_minimal()
+
+
+```
+
+```{r}
+library(ggplot2)
+
+plot_ordination(ps_gen_d, ord_d, color = "Diarrhea7d") +
+  geom_point(size = 3, alpha = 0.8) +
+  stat_ellipse(aes(color = Diarrhea7d), 
+               type = "t",     # robust ellipse
+               lwd = 1) +
+  labs(
+    title = "PCoA of Bray–Curtis Distances by 7-day Diarrhea Risk",
+    color = "Diarrhea 7d"
+  ) +
+  theme_minimal()
+
+```
+
+
+```{r}
+library(phyloseq)
+library(vegan)
+
+# Bray–Curtis distances from your genus-level, RA-transformed object
+bc <- phyloseq::distance(pcoa_ps, method = "bray")
+meta_df <- as(sample_data(pcoa_ps), "data.frame")
+
+```
+
+
+```{r}
+set.seed(1234)
+disp <- betadisper(as.dist(bc), meta_df$Risk7d)
+anova(disp)                 # classical ANOVA for dispersion differences
+permutest(disp, permutations = 9999)  # permutation test (robust)
+plot(disp)                  # optional: visualize group dispersions
+
+```
+
+```{r}
+library(dplyr)
+
+meta_df <- meta_df %>%
+  left_join(meta %>% select(Patient_ID, Age, Sex, Chemotherapy), by = "Patient_ID")
+colnames(meta_df)
+
+```
+```{r}
+summary(meta_df$Age)
+table(meta_df$Sex)
+table(meta_df$Risk7d)
+
+```
+```{r}
+library(vegan)
+
+set.seed(123)
+adonis_patient <- adonis2(
+  bc_ok ~ Patient_ID,
+  data = md_ok,
+  permutations = 9999
+)
+
+adonis_patient
+
+```
+
+
+
+```{r}
+library(vegan)
+
+# ensure covariates are in meta_df
+# (only do this once; adjust names as needed)
+meta_df$Age <- as.numeric(meta_df$Age)
+meta_df$Sex <- factor(meta_df$Sex)
+meta_df$Chemotherapy <- factor(meta_df$Chemotherapy)
+meta_df$Risk7d <- factor(meta_df$Risk7d)
+
+# drop rows with missing model fields (and subset the distance to match)
+keep <- complete.cases(meta_df[, c("Risk7d","Age","Sex","Chemotherapy","Patient_ID")])
+bc_ok <- as.dist(as.matrix(bc)[keep, keep])
+md_ok <- meta_df[keep, ]
+
+set.seed(1234)
+perm_blocked <- adonis2(
+  bc_ok ~ Risk7d + Age + Sex + Chemotherapy,
+  data = md_ok,
+  permutations = 9999,
+  strata = md_ok$Patient_ID,   # <- restrict permutations within patient
+  by = "margin"
+)
+perm_blocked
+```
